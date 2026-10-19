@@ -4,18 +4,33 @@ Easiest way to host your mp3 collection online — generate a modern static HTML
 
 ## Features
 
-- Clean, responsive design with light/dark themes (no Bootstrap dependency)
-- Reads ID3 metadata — title, artist, album and track duration
-- Extracts embedded cover art (falls back to a music glyph when none)
+- Clean, responsive design with light/dark themes, SVG icons and self-hosted
+  fonts (no external requests besides your audio)
+- Fast generation: the collection is listed once and audio files are never
+  opened (titles come from file names, so no tag reading over a slow share)
+- Cover art from standalone images (`cover.jpg`, `folder.jpg`, a `Cover/`
+  subfolder…); album pages and the player are tinted with the cover's colour,
+  and folders without art get a generated gradient tile
 - Optional cover-art thumbnails (`generate_thumbnails`) — serves downsized
-  480px covers for faster loads while keeping the full-res originals
-- Instant client-side search/filter of tracks and folders
-- Sticky bottom player bar with scrubber, time, volume, prev/next
-- Shuffle and repeat (off / all / one) playback modes
+  480px covers for faster loads
+- Album pages with a header (cover, track count, size, total length) and
+  Play / Shuffle / Add to queue / download `.m3u8` playlist buttons
+- Library-wide search of every folder and track (`/` to focus)
+- Breadcrumb navigation and a "Recently added" row on the home page
+- Playback continues while you browse — folder pages load in place
+- Sticky player bar with scrubber, volume/mute, shuffle and repeat
+  (off / all / one); full-screen player on phones
+- Lock-screen, headphone and media-key controls (Media Session API)
+- Keyboard shortcuts: Space/K play-pause, ←/→ seek 5 s, Shift+←/→ previous/next,
+  M mute, / search, Esc close
+- Track lengths are learned in the browser (from playback and a background
+  probe of the open page) and cached
 - Editable play queue — "play next" / "add to queue" per track, with a slide-out
   drawer to reorder (drag), remove or clear; persists in the browser
-- Theme toggle and resume of the last track + position (saved in the browser)
-- Recursive folder navigation
+- Shareable links to a track (`page.html#play=<file>`)
+- Installable to a phone's home screen (web app manifest)
+- Theme/layout toggles and resume of the last track + position (saved in the
+  browser)
 
 ## Requirements
 
@@ -40,16 +55,17 @@ cp config.py.example config.py
 python generate.py
 ```
 
-The generator writes `index.html` (plus one page per subfolder) and the shared
-assets in `files/` into your configured `html_folder`. Serve that folder with any
+The generator writes `index.html` (plus one page per subfolder), `search.json`,
+`manifest.webmanifest` and the shared assets in `files/` (copied from
+`web/files/`) into your configured `html_folder`. Serve that folder with any
 static web server and point `public_path` at where the MP3 files are served from.
 
 ## Run with Docker Compose
 
 The Docker setup runs two services defined in `docker-compose.yml`:
 
-- `generator` — builds the image from the `Dockerfile`, reads your MP3
-  collection (mounted read-only) to extract tags and cover art, and writes the
+- `generator` — builds the image from the `Dockerfile`, scans your MP3
+  collection (mounted read-only) for audio files and cover images, and writes the
   generated gallery into a shared `site` volume. It regenerates on an interval
   so new music is picked up automatically.
 - `web` — an `nginx:alpine` container that serves the generated gallery from
@@ -77,8 +93,8 @@ Settings in `.env`:
 | `REFRESH_INTERVAL` | no | Seconds between regenerations to pick up new music (default `3600`). Use `0` to generate once and exit. |
 | `SITE_NAME` | no | Title shown in the browser tab and page header. |
 | `SITE_LOGO` | no | Logo/emoji shown before the site name. |
-| `DOWNLOAD_ICON` | no | Icon/text used for the per-track download link. |
 | `GENERATE_THUMBNAILS` | no | `true`/`false` — generate downsized 480px cover thumbnails. |
+| `RECENT_COUNT` | no | Albums in the home page's "Recently added" row (default `12`, `0` hides it). |
 
 ### 2. Start it
 

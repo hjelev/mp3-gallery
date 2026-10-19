@@ -1,4 +1,4 @@
-# Directory containing the MP3 files (read locally to scan + extract metadata)
+# Directory containing the MP3 files (scanned for audio files + cover images)
 local_path = '/home/masoko/git/mp3-web-list/web/mp3'
 
 # Path to store the generated html files (e.g. the web root you serve)
@@ -13,10 +13,10 @@ site_name = 'MP3 Gallery'
 # Logo/emoji shown before the site name in the header
 site_logo = '🎵'
 
-# Icon/text used for the per-track download link
-download_icon = '⬇''
-
 # Generate downsized cover-art thumbnails (max 480px on the longest edge)
 # alongside the originals. The gallery displays the thumbnails; full-res covers
 # are kept too. Existing thumbnails are not regenerated.
 generate_thumbnails = True
+
+# Number of albums in the home page's "Recently added" row (0 hides it)
+recent_count = 12

@@ -1,12 +1,14 @@
 # Scan a folder and generate HTML files with links to the MP3 files in that folder recursively.
 
-import os
-import glob
+import colorsys
 import hashlib
 import html
+import json
+import os
 import re
+import shutil
 import time
-from collections import Counter
+from collections import Counter, namedtuple
 from datetime import datetime
 from urllib.parse import quote
 
@@ -35,6 +37,10 @@ except ImportError:  # pragma: no cover - Pillow only needed for thumbnails
 
 COVERS_SUBDIR = os.path.join('files', 'covers')
 
+# Front-end assets (css/js/icons/fonts) shipped with the generator; copied into
+# ``<html_folder>/files`` on every run so the site always matches this code.
+ASSETS_SRC = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'web', 'files')
+
 # Longest-edge size (px) for generated cover thumbnails. Matches the largest
 # the cover ever renders (the grid "big image" view) scaled for HiDPI displays.
 THUMB_MAX_PX = 480
@@ -62,35 +68,128 @@ AUDIO_EXTS = (
 )
 
 
-def count_mp3_files(path):
-    total = 0
-    for _root, _dirs, files in os.walk(path):
-        total += sum(1 for f in files if f.lower().endswith(AUDIO_EXTS))
-    return total
+def _asset_version():
+    """Short content hash of the front-end assets, appended as ``?v=`` so
+    browsers pick up new css/js/icons right after a regeneration."""
+    digest = hashlib.sha1()
+    for name in ('style.css', 'audioPlayer.js', 'icons.svg'):
+        try:
+            with open(os.path.join(ASSETS_SRC, name), 'rb') as fh:
+                digest.update(fh.read())
+        except OSError:
+            pass
+    return digest.hexdigest()[:10]
 
 
-def get_mp3_files(local_path):
-    mp3_files = sorted([f for f in os.listdir(local_path) if f.lower().endswith(AUDIO_EXTS)])
-    return mp3_files
+ASSET_VERSION = _asset_version()
 
 
-def folder_has_audio(local_path):
-    """True if this folder or any descendant contains an audio file."""
-    for _root, _dirs, files in os.walk(local_path):
-        if any(f.lower().endswith(AUDIO_EXTS) for f in files):
-            return True
-    return False
+def natural_key(name):
+    """Sort key that orders embedded numbers numerically, so ``2 Song`` sorts
+    before ``10 Song`` (plain string sorting puts ``10`` first)."""
+    parts = re.split(r'(\d+)', name.casefold())
+    # re.split with a capture group alternates text/number, numbers at odd indexes.
+    return [int(p) if i % 2 else p for i, p in enumerate(parts)]
 
 
-def get_folders(local_path):
-    """List subfolders that contain audio (recursively).
+AudioFile = namedtuple('AudioFile', 'name size mtime')
 
-    Art-only folders (e.g. a ``Cover`` folder holding just images) are skipped
-    so they are never rendered or linked; their art is still reused via
-    :func:`find_folder_cover`.
+
+class Folder:
+    """One directory of the collection, read once by :func:`scan_folder`.
+
+    Everything later stages need — subfolders, audio files with size/mtime,
+    image names and recursive totals — is captured in that single pass, so the
+    (often network-mounted) collection is never listed twice.
     """
-    folders = sorted([f for f in os.listdir(local_path) if os.path.isdir(os.path.join(local_path, f))])
-    return [f for f in folders if folder_has_audio(os.path.join(local_path, f))]
+    __slots__ = ('path', 'rel', 'name', 'mtime', 'parent', 'subdirs', 'audio',
+                 'images', 'total_tracks', 'total_bytes', 'page')
+
+    def __init__(self, path, rel, mtime, parent=None):
+        self.path = path
+        self.rel = rel              # path relative to config.local_path ('' = root)
+        self.name = os.path.basename(rel)
+        self.mtime = mtime
+        self.parent = parent
+        self.subdirs = []           # every subfolder, sorted naturally
+        self.audio = []             # AudioFile entries directly in this folder
+        self.images = []            # image file names directly in this folder
+        self.total_tracks = 0       # audio files here and in all descendants
+        self.total_bytes = 0
+        self.page = None            # generated page name, see assign_pages()
+
+    @property
+    def has_audio(self):
+        return self.total_tracks > 0
+
+    @property
+    def children(self):
+        """Subfolders that contain audio (recursively).
+
+        Art-only folders (e.g. a ``Cover`` folder holding just images) are
+        skipped so they are never rendered or linked; their art is still reused
+        via :func:`find_folder_cover`.
+        """
+        return [d for d in self.subdirs if d.has_audio]
+
+    @property
+    def artist(self):
+        """Best guess at the artist: the parent folder's name, for folders at
+        least two levels deep (``Artist/Album``). Tags are not read."""
+        if self.parent is not None and self.parent.parent is not None:
+            return self.parent.name
+        return ''
+
+
+def scan_folder(path, rel='', parent=None, _seen=None):
+    """Recursively read ``path`` into a :class:`Folder` tree in one pass."""
+    try:
+        st = os.stat(path)
+    except OSError:
+        return Folder(path, rel, 0.0, parent)
+    folder = Folder(path, rel, st.st_mtime, parent)
+
+    # Guard against symlink loops (a link pointing back up the tree).
+    if _seen is None:
+        _seen = set()
+    key = (st.st_dev, st.st_ino)
+    if key in _seen:
+        return folder
+    _seen.add(key)
+
+    try:
+        entries = list(os.scandir(path))
+    except OSError:
+        return folder
+
+    for entry in entries:
+        try:
+            if entry.is_dir():
+                sub_rel = os.path.join(rel, entry.name) if rel else entry.name
+                folder.subdirs.append(scan_folder(entry.path, sub_rel, folder, _seen))
+            elif entry.is_file():
+                lower = entry.name.lower()
+                if lower.endswith(AUDIO_EXTS):
+                    est = entry.stat()
+                    folder.audio.append(AudioFile(entry.name, est.st_size, est.st_mtime))
+                elif os.path.splitext(lower)[1].lstrip('.') in _IMAGE_EXTS:
+                    folder.images.append(entry.name)
+        except OSError:
+            continue
+
+    folder.subdirs.sort(key=lambda d: natural_key(d.name))
+    folder.audio.sort(key=lambda a: natural_key(a.name))
+    folder.total_tracks = len(folder.audio) + sum(d.total_tracks for d in folder.subdirs)
+    folder.total_bytes = (sum(a.size for a in folder.audio) +
+                          sum(d.total_bytes for d in folder.subdirs))
+    return folder
+
+
+def walk(folder):
+    """Yield ``folder`` and every audio-bearing descendant, parents first."""
+    yield folder
+    for child in folder.children:
+        yield from walk(child)
 
 
 def clean_title_from_filename(filename):
@@ -127,6 +226,42 @@ def reserve_html_name(slug, generated):
     return name
 
 
+def assign_pages(root):
+    """Give every audio-bearing folder a unique page name; return all names.
+
+    Names are assigned before any page is rendered so any page can link to any
+    other (e.g. the home page's "Recently added" shelf). Each folder reserves
+    its children's names before descending — the order pages were always
+    named in — so existing URLs stay stable. ``statistics.html`` is reserved up
+    front so a user folder can never slug to it.
+    """
+    generated = {'index.html', 'statistics.html'}
+    root.page = 'index.html'
+
+    def visit(folder):
+        children = folder.children
+        for child in children:
+            child.page = reserve_html_name(slugify(child.name), generated)
+        for child in children:
+            visit(child)
+
+    visit(root)
+    return generated
+
+
+def media_url(rel_path):
+    """Public URL of a file in the collection (``rel_path`` relative to
+    ``local_path``).
+
+    Only the part below ``public_path`` is percent-encoded; encoding the whole
+    URL would also mangle its scheme and port (``http%3A//host%3A8080``).
+    """
+    base = config.public_path
+    if not base.endswith('/'):
+        base += '/'
+    return base + quote(rel_path.replace(os.sep, '/'), safe='/')
+
+
 def format_elapsed(seconds):
     """Human-readable elapsed run time, e.g. ``3.2 s`` or ``1 min 05 s``."""
     seconds = max(0.0, float(seconds or 0))
@@ -149,6 +284,19 @@ def format_filesize(num_bytes):
             return f'{size:.1f} {unit}'
         size /= 1024
     return f'{size:.1f} TB'
+
+
+def _plural(count, word):
+    return f'{count:,} {word}' + ('' if count == 1 else 's')
+
+
+def folder_summary(folder):
+    """Short description of a folder's contents, e.g. ``3 folders · 42 tracks``."""
+    parts = []
+    if folder.children:
+        parts.append(_plural(len(folder.children), 'folder'))
+    parts.append(_plural(folder.total_tracks, 'track'))
+    return ' · '.join(parts)
 
 
 def _thumb_path(dest_path):
@@ -223,31 +371,23 @@ def _save_cover_file(src_path, covers_dir):
     return _cover_web_path(dest)
 
 
-def _best_cover_in_dir(local_path):
+def _best_cover_in_dir(folder):
     """Return the abs path to the best standalone cover image directly in a
     single folder, or None.
 
     Only known cover-style filenames are considered so that incidental images
     (back/inside/booklet/spectrum scans) are never picked.
     """
-    try:
-        entries = [f for f in os.listdir(local_path)
-                   if os.path.isfile(os.path.join(local_path, f))]
-    except OSError:
-        return None
-
     # Index images by (lowercase stem, lowercase ext) for quick lookup.
     images = []
-    for name in entries:
+    for name in folder.images:
         stem, ext = os.path.splitext(name)
-        ext = ext.lstrip('.').lower()
-        if ext in _IMAGE_EXTS:
-            images.append((stem.lower(), ext, name))
+        images.append((stem.lower(), ext.lstrip('.').lower(), name))
 
     if not images:
         return None
 
-    folder_stem = os.path.basename(os.path.normpath(local_path)).lower()
+    folder_stem = os.path.basename(os.path.normpath(folder.path)).lower()
 
     # Predicates in priority order; first matching group wins.
     matchers = [
@@ -265,7 +405,7 @@ def _best_cover_in_dir(local_path):
         if candidates:
             # Tie-break by extension preference order.
             candidates.sort(key=lambda img: _IMAGE_EXTS.index(img[1]))
-            return os.path.join(local_path, candidates[0][2])
+            return os.path.join(folder.path, candidates[0][2])
 
     # Last resort: any image whose name isn't an obvious non-cover scan, so art
     # is found regardless of how it's named.
@@ -273,336 +413,516 @@ def _best_cover_in_dir(local_path):
                  if not any(h in img[0] for h in _NON_COVER_HINTS)]
     if leftovers:
         leftovers.sort(key=lambda img: (_IMAGE_EXTS.index(img[1]), img[0]))
-        return os.path.join(local_path, leftovers[0][2])
+        return os.path.join(folder.path, leftovers[0][2])
     return None
 
 
-def find_folder_cover(local_path):
+def find_folder_cover(folder):
     """Return the abs path to the best cover image for this folder, or None.
 
     Looks in the folder itself first, then falls back to any art-only
     subfolder (e.g. a ``Cover`` folder that holds only images and no audio),
     so cover art is reused even though such folders are not listed.
     """
-    cover = _best_cover_in_dir(local_path)
+    cover = _best_cover_in_dir(folder)
     if cover:
         return cover
-
-    try:
-        subdirs = sorted(f for f in os.listdir(local_path)
-                         if os.path.isdir(os.path.join(local_path, f)))
-    except OSError:
-        return None
-
-    for sub in subdirs:
-        sub_path = os.path.join(local_path, sub)
-        if folder_has_audio(sub_path):
+    for sub in folder.subdirs:
+        if sub.has_audio:
             continue
-        cover = _best_cover_in_dir(sub_path)
+        cover = _best_cover_in_dir(sub)
         if cover:
             return cover
     return None
 
 
-def extract_metadata(local_file_path, filename, covers_dir, folder_cover_url=None):
-    """Return display metadata derived without opening the audio file.
+_cover_memo = {}
 
-    Reading ID3/tag metadata and embedded cover art meant opening every file —
-    the dominant cost of generation, especially over a network share — so it is
-    intentionally not done. Titles come from the filename and cover art from
-    standalone folder images (``folder_cover_url``) only.
+
+def folder_cover(folder, covers_dir):
+    """Web URL of the folder's cover art, or None.
+
+    Uses the folder's own art, else its parent's (not the root's), so the
+    ``Disc 1``/``Disc 2`` folders of an album share the album's cover.
+    Memoised: each folder is asked several times (its page, its card in the
+    parent, the "Recently added" shelf and the search index).
     """
-    return {
-        'title': clean_title_from_filename(filename),
-        'artist': '',
-        'album': '',
-        'duration': '',
-        'cover_url': folder_cover_url,
-    }
+    if folder.path not in _cover_memo:
+        cover = _save_cover_file(find_folder_cover(folder), covers_dir)
+        if not cover and folder.parent is not None and folder.parent.parent is not None:
+            cover = _save_cover_file(find_folder_cover(folder.parent), covers_dir)
+        _cover_memo[folder.path] = cover
+    return _cover_memo[folder.path]
 
 
-def header_html(file_name, mp3_files, parent_file_name=None, display_name=None):
-    title = html.escape(config.site_name)
-    head = """
-    <!DOCTYPE html>
-    <html lang="en">
-    <head>
-        <meta charset="UTF-8">
-        <meta name="viewport" content="width=device-width, initial-scale=1">
-        <title>{title}</title>
-        <link rel="preconnect" href="https://fonts.googleapis.com">
-        <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap">
-        <link rel="stylesheet" href="files/style.css">
-        <link rel="icon" type="image/x-icon" href="https://icons.iconarchive.com/icons/icondesigner.net/hyperion/32/Sidebar-Music-icon.png">
-    </head>
-    <body>
-        <header class="topbar">
-            <div class="topbar-inner">
-    """.format(title=title)
-
-    if file_name != 'index.html':
-        head += """
-                <a id="backButton" href="{href}" class="icon-btn" title="Back" aria-label="Back">‹</a>
-                <h1 class="site-title"><span class="folder-glyph">📁</span> {name}</h1>
-        """.format(href=page_href(parent_file_name or 'index.html'),
-                   name=html.escape(display_name if display_name is not None
-                                    else file_name.replace('.html', '')))
-    else:
-        head += """
-                <h1 class="site-title"><span class="site-logo">{logo}</span> {name}</h1>
-        """.format(logo=html.escape(config.site_logo), name=title)
-
-    add_folder_btn = ''
-    if mp3_files:
-        add_folder_btn = (
-            '<button id="addFolderButton" type="button" class="icon-btn" '
-            'title="Add this folder to the queue" aria-label="Add this folder to the queue">'
-            '<svg viewBox="0 0 24 24" width="20" height="20" fill="none" '
-            'stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" '
-            'aria-hidden="true">'
-            '<path d="M3 7a2 2 0 0 1 2-2h4l2 2h6a2 2 0 0 1 2 2v3"/>'
-            '<path d="M3 7v10a2 2 0 0 0 2 2h7"/>'
-            '<line x1="18" y1="14" x2="18" y2="20"/>'
-            '<line x1="15" y1="17" x2="21" y2="17"/>'
-            '</svg></button>'
-        )
-
-    head += """
-                <div class="topbar-actions">
-                    <input id="search" type="search" class="search-input" placeholder="Search tracks…" aria-label="Search tracks" autocomplete="off">
-                    {add_folder_btn}
-                    <button id="layoutToggle" type="button" class="icon-btn" title="Toggle layout" aria-label="Toggle layout">☰</button>
-                    <button id="themeToggle" type="button" class="icon-btn" title="Toggle theme" aria-label="Toggle theme">🌙</button>
-                </div>
-            </div>
-        </header>""".format(add_folder_btn=add_folder_btn) + """
-        <main class="container">
-            <ul id="audioFiles" class="track-list grid-view">
-    """
-    return head
-
-
-def resolve_folder_cover(folder_path, covers_dir):
-    """Return the best cover web URL for a folder, or None.
+def resolve_folder_cover(folder, covers_dir):
+    """Return the best cover web URL for a folder's card, or None.
 
     Resolution order:
       1. A standalone cover image in this folder (or an art-only subfolder),
-         via :func:`find_folder_cover`.
+         via :func:`folder_cover`.
       2. Recurse into the first (sorted) subfolder that contains audio, so a
          folder holding only subfolders inherits art from the first one — even
          when it lives several levels deep.
 
-    Embedded track art is intentionally not read (see :func:`extract_metadata`).
+    Embedded track art is intentionally not read — opening every audio file is
+    by far the slowest part of generation, especially over a network share.
     """
-    cover_url = _save_cover_file(find_folder_cover(folder_path), covers_dir)
+    cover_url = folder_cover(folder, covers_dir)
     if cover_url:
         return cover_url
-
-    for sub in get_folders(folder_path):  # sorted, already filtered to audio-bearing
-        cover_url = resolve_folder_cover(os.path.join(folder_path, sub), covers_dir)
+    for child in folder.children:
+        cover_url = resolve_folder_cover(child, covers_dir)
         if cover_url:
             return cover_url
     return None
 
 
-def folder_card_meta(folder_path, covers_dir):
-    """Return (cover_url, artist) for a folder's album-style card.
+_accent_memo = {}
 
-    Cover reuses :func:`resolve_folder_cover` (which descends into subfolders
-    when needed). Artist is always blank — track tags are no longer read.
+
+def cover_accent(cover_url):
+    """``"<hue> <saturation>"`` of the most vivid colour in a cover, or None.
+
+    Used to tint album pages and the player bar. Pixels are bucketed by hue and
+    weighted by saturation × brightness so vivid colours beat greys, blacks and
+    whites; mostly-greyscale art returns None (the default accent is kept).
     """
-    return resolve_folder_cover(folder_path, covers_dir), ''
+    if not cover_url or Image is None:
+        return None
+    if cover_url in _accent_memo:
+        return _accent_memo[cover_url]
+
+    accent = None
+    try:
+        with Image.open(os.path.join(config.html_folder, cover_url)) as im:
+            im.draft('RGB', (64, 64))   # fast JPEG downscale while decoding
+            im = im.convert('RGB')
+            im.thumbnail((48, 48))
+            data = im.tobytes()
+        pixels = list(zip(data[0::3], data[1::3], data[2::3]))
+    except Exception:
+        pixels = []
+
+    weights = [0.0] * 36
+    sats = [0.0] * 36
+    for r, g, b in pixels:
+        h, s, v = colorsys.rgb_to_hsv(r / 255, g / 255, b / 255)
+        if s < 0.2 or v < 0.2:
+            continue
+        w = s * v
+        bucket = int(h * 36) % 36
+        weights[bucket] += w
+        sats[bucket] += s * w
+    if pixels and max(weights) >= len(pixels) * 0.03:
+        best = max(range(36), key=lambda i: weights[i])
+        hue = round((best + 0.5) * 10)
+        sat = min(85, max(40, round(sats[best] / weights[best] * 100)))
+        accent = f'{hue} {sat}'
+
+    _accent_memo[cover_url] = accent
+    return accent
 
 
-def generate_folders_html(folders, local_path, covers_dir, folder_files):
+def accent_attrs(accent):
+    """``data-accent`` + CSS variables that retint an element (see style.css)."""
+    if not accent:
+        return ''
+    hue, sat = accent.split()
+    return f' data-accent="{accent}" style="--hue:{hue};--sat:{sat}%"'
+
+
+def icon(name):
+    """Inline reference to a symbol in the ``files/icons.svg`` sprite."""
+    return (f'<svg class="i" aria-hidden="true">'
+            f'<use href="files/icons.svg?v={ASSET_VERSION}#{name}"></use></svg>')
+
+
+def placeholder_html(name, glyph=None):
+    """Generated stand-in cover: a gradient seeded by ``name`` with its initials
+    (or an icon), so every art-less folder gets a stable, distinct tile."""
+    hue = int(hashlib.sha1(name.encode('utf-8', 'replace')).hexdigest()[:4], 16) % 360
+    if glyph:
+        inner = icon(glyph)
+    else:
+        words = re.findall(r'\w+', name)
+        inner = html.escape(''.join(w[0] for w in words[:2]).upper()) or icon('music')
+    return f'<span class="ph" style="--ph-h:{hue}">{inner}</span>'
+
+
+def cover_html(cover_url, name, glyph=None):
+    if cover_url:
+        return f'<img src="{url_path(cover_url)}" alt="" loading="lazy" decoding="async">'
+    return placeholder_html(name, glyph)
+
+
+def crumbs_html(trail):
+    """Breadcrumb trail from ``[(label, page_file), ...]``, root first; the
+    last entry is the current page."""
+    parts = []
+    last = len(trail) - 1
+    for i, (label, page) in enumerate(trail):
+        text = f'<span class="crumb-text">{html.escape(label)}</span>'
+        if i == 0:
+            text = f'<span class="site-logo">{html.escape(config.site_logo)}</span>' + text
+        else:
+            parts.append(f'<span class="crumb-sep">{icon("chevron-right")}</span>')
+        if i == last:
+            parts.append(f'<span class="crumb current" aria-current="page">{text}</span>')
+        else:
+            parts.append(f'<a class="crumb" href="{page_href(page)}">{text}</a>')
+    return ''.join(parts)
+
+
+def trail_for(folder):
+    chain = []
+    while folder is not None:
+        chain.append(folder)
+        folder = folder.parent
+    chain.reverse()
+    return [(config.site_name, 'index.html')] + [(f.name, f.page) for f in chain[1:]]
+
+
+# Applies the saved theme/layout before first paint (audioPlayer.js loads last).
+_HEAD_SCRIPT = (
+    "(function(){var r=document.documentElement;r.classList.add('js');"
+    "try{var s=localStorage,t=s.getItem('mp3gallery:theme');"
+    "r.setAttribute('data-theme',t==='dark'||t==='light'?t:"
+    "(matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light'));"
+    "if(s.getItem('mp3gallery:layout')==='list')r.setAttribute('data-layout','list');"
+    "}catch(e){}})();"
+)
+
+
+def page_html(title, trail, main_html, footer_text, main_title='', accent=None):
+    """Full document shared by every page.
+
+    ``#crumbs``, ``#main`` and ``#footer`` are what audioPlayer.js swaps when
+    navigating in place; everything else (top bar, player, queue) persists
+    across navigation so playback never stops.
+    """
+    v = ASSET_VERSION
+    return f"""<!DOCTYPE html>
+<html lang="en" data-layout="grid" data-icons="files/icons.svg?v={v}">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+    <title>{html.escape(title)}</title>
+    <meta name="theme-color" content="#4f46e5">
+    <script>{_HEAD_SCRIPT}</script>
+    <link rel="stylesheet" href="files/style.css?v={v}">
+    <link rel="icon" href="files/favicon.svg?v={v}" type="image/svg+xml">
+    <link rel="apple-touch-icon" href="files/icon-180.png">
+    <link rel="manifest" href="manifest.webmanifest">
+</head>
+<body>
+    <header class="topbar">
+        <div class="topbar-inner">
+            <nav id="crumbs" class="crumbs" aria-label="Breadcrumb">{crumbs_html(trail)}</nav>
+            <div class="topbar-actions">
+                <label class="search-wrap">
+                    {icon('search')}
+                    <input id="search" type="search" class="search-input" placeholder="Search library…" aria-label="Search library" autocomplete="off" aria-controls="searchResults">
+                    <kbd class="search-kbd" aria-hidden="true">/</kbd>
+                </label>
+                <button id="layoutToggle" type="button" class="icon-btn" title="Toggle layout" aria-label="Toggle layout">{icon('list')}</button>
+                <button id="themeToggle" type="button" class="icon-btn" title="Toggle theme" aria-label="Toggle theme">{icon('moon')}</button>
+            </div>
+        </div>
+        <div id="searchResults" class="search-results" hidden></div>
+    </header>
+    <main id="main" class="container page" tabindex="-1" data-title="{html.escape(main_title)}"{accent_attrs(accent)}>
+{main_html}
+    </main>
+    <footer id="footer" class="footer"><span class="muted">{html.escape(footer_text)}</span></footer>
+{player_bar_html()}
+</body>
+</html>
+"""
+
+
+def hero_html(folder, covers_dir):
+    """Album header: big cover, name, counts and play/shuffle/queue actions."""
+    cover = folder_cover(folder, covers_dir)
+    kicker = ''
+    if folder.artist:
+        kicker = (f'<a class="hero-kicker" href="{page_href(folder.parent.page)}">'
+                  f'{html.escape(folder.artist)}</a>')
+    size = sum(a.size for a in folder.audio)
+    name = folder.name or config.site_name
+    return f"""
+        <section class="hero">
+            <div class="hero-cover">{cover_html(cover, name)}</div>
+            <div class="hero-info">
+                {kicker}
+                <h2 class="hero-title">{html.escape(name)}</h2>
+                <p class="hero-meta"><span>{_plural(len(folder.audio), 'track')}</span><span>{format_filesize(size)}</span><span id="heroDuration" hidden></span></p>
+                <div class="hero-actions">
+                    <button type="button" class="btn btn-primary" data-action="play-all">{icon('play')}<span>Play</span></button>
+                    <button type="button" class="btn" data-action="shuffle-all">{icon('shuffle')}<span>Shuffle</span></button>
+                    <button type="button" class="btn btn-icon" data-action="queue-all" title="Add folder to queue" aria-label="Add folder to queue">{icon('folder-plus')}</button>
+                    <button type="button" class="btn btn-icon" data-action="m3u" title="Download playlist (.m3u8)" aria-label="Download playlist">{icon('playlist')}</button>
+                </div>
+            </div>
+        </section>"""
+
+
+def page_head_html(folder):
+    """Simple header for folders that only hold subfolders (e.g. an artist)."""
+    return f"""
+        <div class="page-head">
+            <h2 class="page-title">{html.escape(folder.name)}</h2>
+            <p class="page-meta">{html.escape(folder_summary(folder))}</p>
+        </div>"""
+
+
+def recent_albums(root, limit):
+    """The ``limit`` most recently added folders that hold tracks directly,
+    newest first — by the folder's own or its newest file's modification time."""
+    albums = [f for f in walk(root) if f.audio and f is not root]
+    albums.sort(key=lambda f: max([f.mtime] + [a.mtime for a in f.audio]), reverse=True)
+    return albums[:limit]
+
+
+def recent_shelf_html(albums, covers_dir):
+    cards = ''
+    for album in albums:
+        cards += (
+            '<li class="shelf-item">'
+            f'<a href="{page_href(album.page)}">'
+            f'<span class="shelf-cover">{cover_html(folder_cover(album, covers_dir), album.name)}</span>'
+            f'<span class="shelf-name">{html.escape(album.name)}</span>'
+            f'<span class="shelf-sub">{html.escape(album.artist)}</span>'
+            '</a></li>'
+        )
+    return f"""
+        <section class="shelf" aria-label="Recently added">
+            <h2 class="section-title">Recently added</h2>
+            <ul class="shelf-list">{cards}</ul>
+        </section>
+        <h2 class="section-title">Library</h2>"""
+
+
+def generate_folders_html(folders, covers_dir):
     folders_html = ''
     for folder in folders:
-        safe = html.escape(folder)
-        cover_url, artist = folder_card_meta(os.path.join(local_path, folder), covers_dir)
-        artist_safe = html.escape(artist)
-        if cover_url:
-            cover_html = f'<img src="{url_path(cover_url)}" alt="" loading="lazy">'
-        else:
-            cover_html = '<span class="cover-fallback">📁</span>'
+        safe = html.escape(folder.name)
+        cover = cover_html(resolve_folder_cover(folder, covers_dir), folder.name)
         folders_html += (
-            f'<li class="folder-row" data-title="{safe}" data-artist="{artist_safe}">'
-            f'<a href="{page_href(folder_files[folder])}">'
-            f'<span class="folder-cover">{cover_html}</span>'
+            f'<li class="folder-row" data-title="{safe}">'
+            f'<a href="{page_href(folder.page)}">'
+            f'<span class="folder-cover">{cover}</span>'
             '<span class="folder-meta">'
             f'<span class="folder-name">{safe}</span>'
-            f'<span class="folder-sub">{artist_safe}</span>'
+            f'<span class="folder-sub">{html.escape(folder_summary(folder))}</span>'
             '</span>'
-            '<span class="chevron">›</span>'
+            f'<span class="chevron">{icon("chevron-right")}</span>'
             '</a></li>\n'
         )
     return folders_html
 
 
-def new_stats():
-    """Fresh accumulator for collection-wide statistics (see statistics_page_html).
+def generate_mp3_html(folder, covers_dir):
+    cover = folder_cover(folder, covers_dir)
+    accent = cover_accent(cover) or ''
+    artist = html.escape(folder.artist)
+    album = html.escape(folder.name)
+    cover_tile = cover_html(cover, folder.name or config.site_name, glyph='music')
+    actions = (
+        f'<button class="track-action play-next" title="Play next" aria-label="Play next">{icon("play-next")}</button>'
+        f'<button class="track-action add-queue" title="Add to queue" aria-label="Add to queue">{icon("add-queue")}</button>'
+        f'<button class="track-action share-track" title="Copy link" aria-label="Copy link to track">{icon("link")}</button>'
+    )
 
-    Only filesystem-derived facts are tracked, so the stats page is populated
-    even when MP3 tag metadata isn't available.
-    """
-    return {
-        'tracks': 0,
-        'albums': 0,            # folders directly containing audio
-        'total_bytes': 0,
-        'formats': Counter(),   # by file extension
-    }
-
-
-def accumulate_stats(stats, local_file_path, filename):
-    """Fold one track into the running ``stats`` accumulator (no tag reads)."""
-    stats['tracks'] += 1
-
-    try:
-        stats['total_bytes'] += os.path.getsize(local_file_path)
-    except OSError:
-        pass
-
-    ext = os.path.splitext(filename)[1].lstrip('.').lower()
-    if ext:
-        stats['formats'][ext] += 1
-
-
-def generate_mp3_html(public_path, mp3_files, local_path, covers_dir, folder_cover_url=None, stats=None):
     mp3_html = ''
-    for index, mp3_file in enumerate(mp3_files, start=1):
-        mp3_public_path = os.path.join(public_path, mp3_file)
-        local_file_path = os.path.join(local_path, mp3_file)
-        meta = extract_metadata(local_file_path, mp3_file, covers_dir, folder_cover_url)
+    for index, audio in enumerate(folder.audio, start=1):
+        rel = os.path.join(folder.rel, audio.name) if folder.rel else audio.name
+        src = html.escape(media_url(rel))
+        title = html.escape(clean_title_from_filename(audio.name))
+        ext = os.path.splitext(audio.name)[1].lstrip('.').upper()
+        sub = html.escape(f'{ext} · {format_filesize(audio.size)}')
 
-        if stats is not None:
-            accumulate_stats(stats, local_file_path, mp3_file)
-
-        title = html.escape(meta['title'])
-        artist = html.escape(meta['artist'])
-        album = html.escape(meta['album'])
-        duration = html.escape(meta['duration'])
-        cover = meta['cover_url']
-
-        sub_parts = [p for p in (artist, album) if p]
-        sub = ' · '.join(sub_parts)
-
-        if cover:
-            cover_html = f'<img src="{url_path(cover)}" alt="" loading="lazy">'
-        else:
-            cover_html = '<span class="cover-fallback">🎵</span>'
-
-        mp3_html += """
-        <li class="track" data-src="{src}" data-title="{title}" data-artist="{artist}" data-album="{album}" data-duration="{duration}" data-cover="{cover}">
-            <span class="track-cover">{cover_html}</span>
+        mp3_html += f"""
+        <li class="track" tabindex="0" data-src="{src}" data-title="{title}" data-artist="{artist}" data-album="{album}" data-cover="{url_path(cover or '')}" data-accent="{accent}">
+            <span class="track-cover">{cover_tile}</span>
             <span class="track-index">{index}</span>
             <span class="track-meta">
                 <span class="track-title">{title}</span>
                 <span class="track-sub">{sub}</span>
             </span>
-            <span class="track-duration">{duration}</span>
-            <span class="track-actions">
-                <button class="track-action play-next" title="Play next" aria-label="Play next">⏭</button>
-                <button class="track-action add-queue" title="Add to queue" aria-label="Add to queue">＋</button>
-                <a class="track-download" href="{src}" download title="Download" aria-label="Download">{download_icon}</a>
-            </span>
-        </li>
-        """.format(
-            src=url_path(mp3_public_path),
-            title=title,
-            artist=artist,
-            album=album,
-            duration=duration,
-            cover=url_path(cover or ''),
-            cover_html=cover_html,
-            index=index,
-            sub=sub,
-            download_icon=html.escape(config.download_icon),
-        )
+            <span class="track-duration"></span>
+            <span class="track-actions">{actions}<a class="track-action track-download" href="{src}" download title="Download" aria-label="Download">{icon("download")}</a></span>
+        </li>"""
     return mp3_html
 
 
 def player_bar_html():
     """The sticky player bar, queue panel and dialogs, plus the player script.
 
-    Shared by every page (folder pages via :func:`footer_html` and the
-    statistics page) so the player stays present and ``audioPlayer.js`` can
-    restore the saved queue/resume position after navigating between pages.
+    Part of the persistent page chrome (see :func:`page_html`), so the player
+    keeps playing while audioPlayer.js swaps page content in place.
     """
-    return """
-        <div id="playerBar" class="player-bar">
-            <audio id="player" preload="metadata"></audio>
-            <div class="pb-now">
-                <span class="pb-cover"><img id="pbCover" src="" alt=""></span>
-                <span class="pb-meta">
-                    <span id="pbTitle" class="pb-title">—</span>
-                    <span id="pbArtist" class="pb-artist"></span>
-                </span>
-            </div>
-            <div class="pb-controls">
-                <button id="shuffleButton" class="icon-btn" title="Shuffle" aria-label="Shuffle">🔀</button>
-                <button id="prevButton" class="icon-btn" title="Previous" aria-label="Previous">⏮</button>
-                <button id="playButton" class="icon-btn play" title="Play/Pause" aria-label="Play/Pause">▶</button>
-                <button id="nextButton" class="icon-btn" title="Next" aria-label="Next">⏭</button>
-                <button id="repeatButton" class="icon-btn" title="Repeat" aria-label="Repeat">🔁</button>
-                <button id="queueButton" class="icon-btn" title="Queue" aria-label="Queue">☰</button>
-            </div>
-            <div class="pb-progress">
-                <span id="pbCurrent" class="pb-time">0:00</span>
-                <input id="seek" class="seek" type="range" min="0" max="100" value="0" step="0.1" aria-label="Seek">
-                <span id="pbDuration" class="pb-time">0:00</span>
-            </div>
-            <div class="pb-volume">
-                <span class="vol-icon">🔊</span>
-                <input id="volume" class="volume" type="range" min="0" max="1" value="1" step="0.01" aria-label="Volume">
-            </div>
+    return f"""
+    <div id="playerBar" class="player-bar">
+        <audio id="player" preload="metadata"></audio>
+        <button id="pbCollapse" type="button" class="icon-btn pb-collapse" title="Close player" aria-label="Close player">{icon('chevron-down')}</button>
+        <div id="pbNow" class="pb-now">
+            <span class="pb-cover">{icon('music')}<img id="pbCover" alt=""></span>
+            <span class="pb-meta">
+                <span id="pbTitle" class="pb-title">Nothing playing</span>
+                <span id="pbArtist" class="pb-artist"></span>
+            </span>
         </div>
-        <div id="queueBackdrop" class="queue-backdrop" hidden></div>
-        <aside id="queuePanel" class="queue-panel" hidden aria-label="Play queue">
-            <div class="queue-head">
-                <span class="queue-title">Up Next</span>
-                <button id="queueClear" class="queue-clear" title="Clear queue">Clear</button>
-                <button id="queueClose" class="icon-btn" title="Close" aria-label="Close queue">✕</button>
-            </div>
-            <ul id="queueList" class="queue-list"></ul>
-        </aside>
-        <div id="queueDialogBackdrop" class="modal-backdrop" hidden></div>
-        <div id="queueDialog" class="modal" role="dialog" aria-modal="true" aria-labelledby="queueDialogTitle" hidden>
-            <p id="queueDialogTitle" class="modal-title">A queue is already playing</p>
-            <p class="modal-text">Keep the current queue, or replace it?</p>
-            <div class="modal-actions">
-                <button id="qdAddSong" class="modal-btn">Keep queue · add this song</button>
-                <button id="qdAddFolder" class="modal-btn">Keep queue · add whole folder</button>
-                <button id="qdReplace" class="modal-btn">Replace queue with this folder</button>
-                <button id="qdCancel" class="modal-btn modal-btn-ghost">Cancel</button>
-            </div>
+        <div class="pb-controls">
+            <button id="shuffleButton" class="icon-btn" title="Shuffle" aria-label="Shuffle" aria-pressed="false">{icon('shuffle')}</button>
+            <button id="prevButton" class="icon-btn" title="Previous (Shift+←)" aria-label="Previous">{icon('prev')}</button>
+            <button id="playButton" class="icon-btn play" title="Play/Pause (Space)" aria-label="Play/Pause">{icon('play')}</button>
+            <button id="nextButton" class="icon-btn" title="Next (Shift+→)" aria-label="Next">{icon('next')}</button>
+            <button id="repeatButton" class="icon-btn" title="Repeat: off" aria-label="Repeat">{icon('repeat')}</button>
+            <button id="queueButton" class="icon-btn" title="Queue" aria-label="Queue">{icon('queue')}</button>
         </div>
-        <script src="files/audioPlayer.js"></script>
-    """
+        <div class="pb-progress">
+            <span id="pbCurrent" class="pb-time">0:00</span>
+            <input id="seek" class="seek" type="range" min="0" max="100" value="0" step="0.1" aria-label="Seek">
+            <span id="pbDuration" class="pb-time">0:00</span>
+        </div>
+        <div class="pb-volume">
+            <button id="muteButton" class="icon-btn vol-btn" title="Mute (M)" aria-label="Mute">{icon('volume')}</button>
+            <input id="volume" class="volume" type="range" min="0" max="1" value="1" step="0.01" aria-label="Volume">
+        </div>
+    </div>
+    <div id="queueBackdrop" class="queue-backdrop" hidden></div>
+    <aside id="queuePanel" class="queue-panel" hidden aria-label="Play queue">
+        <div class="queue-head">
+            <span class="queue-title">Up Next</span>
+            <button id="queueClear" class="queue-clear" title="Clear queue">Clear</button>
+            <button id="queueClose" class="icon-btn" title="Close" aria-label="Close queue">{icon('x')}</button>
+        </div>
+        <ul id="queueList" class="queue-list"></ul>
+    </aside>
+    <div id="queueDialogBackdrop" class="modal-backdrop" hidden></div>
+    <div id="queueDialog" class="modal" role="dialog" aria-modal="true" aria-labelledby="queueDialogTitle" hidden>
+        <p id="queueDialogTitle" class="modal-title">A queue is already playing</p>
+        <p class="modal-text">Keep the current queue, or replace it?</p>
+        <div class="modal-actions">
+            <button id="qdAddSong" class="modal-btn">Keep queue · add this song</button>
+            <button id="qdAddFolder" class="modal-btn">Keep queue · add whole folder</button>
+            <button id="qdReplace" class="modal-btn">Replace queue with this folder</button>
+            <button id="qdCancel" class="modal-btn modal-btn-ghost">Cancel</button>
+        </div>
+    </div>
+    <script src="files/audioPlayer.js?v={ASSET_VERSION}"></script>"""
 
 
-def footer_html(file_name, mp3_files, folders, total_mp3_count):
+def folder_footer_text(folder):
     stats = []
-    if file_name == 'index.html':
-        stats.append(f'{total_mp3_count} audio files in {len(folders)} folders')
-    if len(mp3_files) > 0:
-        stats.append(f'{len(mp3_files)} audio files in this folder')
-    if len(folders) > 0 and file_name != 'index.html':
-        stats.append(f'{len(folders)} folders')
-    stats_html = ' · '.join(html.escape(s) for s in stats)
+    if folder.parent is None:
+        stats.append(f'{folder.total_tracks} audio files in {len(folder.children)} folders')
+    if folder.audio:
+        stats.append(f'{len(folder.audio)} audio files in this folder')
+    if folder.children and folder.parent is not None:
+        stats.append(f'{len(folder.children)} folders')
+    return ' · '.join(stats)
 
-    footer = """
-            </ul>
-        </main>
-        <footer class="footer">
-            <span class="muted">{stats}</span>
-        </footer>
-    """.format(stats=stats_html)
 
-    footer += player_bar_html()
-    footer += """
-    </body>
-    </html>
+def statistics_link_html():
+    """Special home-page entry (last in the list) linking to the stats page."""
+    return (
+        '<li class="folder-row stat-link" data-title="Statistics">'
+        f'<a href="{page_href("statistics.html")}">'
+        f'<span class="folder-cover"><span class="ph ph-accent">{icon("chart")}</span></span>'
+        '<span class="folder-meta">'
+        '<span class="folder-name">Statistics</span>'
+        '<span class="folder-sub">Collection overview</span>'
+        '</span>'
+        f'<span class="chevron">{icon("chevron-right")}</span>'
+        '</a></li>\n'
+    )
+
+
+def folder_page_html(folder, covers_dir, recent=None):
+    is_root = folder.parent is None
+    accent = cover_accent(folder_cover(folder, covers_dir)) if folder.audio and not is_root else None
+
+    body = ''
+    if is_root:
+        pass  # the home page leads with the shelf and library, not an album header
+    elif folder.audio:
+        body += hero_html(folder, covers_dir)
+    else:
+        body += page_head_html(folder)
+    if recent:
+        body += recent_shelf_html(recent, covers_dir)
+    body += '\n        <ul id="audioFiles" class="track-list">\n'
+    body += generate_folders_html(folder.children, covers_dir)
+    body += generate_mp3_html(folder, covers_dir)
+    if is_root:
+        body += statistics_link_html()
+    body += '        </ul>'
+
+    title = config.site_name if is_root else f'{folder.name} · {config.site_name}'
+    return page_html(title, trail_for(folder), body, folder_footer_text(folder),
+                     main_title=folder.name or config.site_name, accent=accent)
+
+
+def build_search_index(root, covers_dir):
+    """Compact library index for the client-side search (``search.json``).
+
+    ``folders`` rows are ``[name, page, parent_index, cover, accent]`` in
+    parent-first order; ``tracks`` rows are ``[folder_index, file_name]``. The
+    browser rebuilds titles and URLs from these exactly as the generator does,
+    which keeps the file small (no per-track URLs).
     """
-    return footer
+    folders, tracks = [], []
+    index_of = {}
+    for folder in walk(root):
+        index_of[folder.path] = len(folders)
+        parent = index_of[folder.parent.path] if folder.parent is not None else -1
+        cover = folder_cover(folder, covers_dir) or ''
+        folders.append([folder.name, folder.page, parent, cover, cover_accent(cover) or ''])
+        for audio in folder.audio:
+            tracks.append([index_of[folder.path], audio.name])
+    return {'base': media_url(''), 'folders': folders, 'tracks': tracks}
+
+
+def manifest_json():
+    """Web app manifest, so the gallery can be installed to a phone's home screen."""
+    return {
+        'name': config.site_name,
+        'short_name': config.site_name,
+        'start_url': './',
+        'scope': './',
+        'display': 'standalone',
+        'background_color': '#15171c',
+        'theme_color': '#4f46e5',
+        'icons': [
+            {'src': 'files/icon-192.png', 'sizes': '192x192', 'type': 'image/png'},
+            {'src': 'files/icon-512.png', 'sizes': '512x512', 'type': 'image/png'},
+            {'src': 'files/icon-maskable-512.png', 'sizes': '512x512', 'type': 'image/png',
+             'purpose': 'maskable'},
+        ],
+    }
+
+
+def collect_stats(root):
+    """Collection-wide statistics for the stats page, from the scanned tree.
+
+    Only filesystem-derived facts are tracked (no tag reads).
+    """
+    stats = {
+        'tracks': root.total_tracks,
+        'albums': 0,            # folders directly containing audio
+        'total_bytes': root.total_bytes,
+        'formats': Counter(),   # by file extension
+    }
+    for folder in walk(root):
+        if folder.audio:
+            stats['albums'] += 1
+        for audio in folder.audio:
+            ext = os.path.splitext(audio.name)[1].lstrip('.').lower()
+            if ext:
+                stats['formats'][ext] += 1
+    return stats
 
 
 def _stat_card(value, label):
@@ -640,13 +960,8 @@ def statistics_page_html(stats, generated_at=None, elapsed_seconds=0):
     """Build the standalone Statistics page from a collected ``stats`` dict.
 
     ``generated_at`` is a ``datetime`` for when the site was built and
-    ``elapsed_seconds`` how long the build took. Reuses ``style.css`` and
-    ``audioPlayer.js`` (theme toggle works; the player block self-disables when
-    there's no ``#player`` element on the page).
+    ``elapsed_seconds`` how long the build took.
     """
-    title = html.escape(config.site_name)
-    logo = html.escape(config.site_logo)
-
     tracks = stats['tracks']
 
     cards = ''.join([
@@ -658,113 +973,53 @@ def statistics_page_html(stats, generated_at=None, elapsed_seconds=0):
 
     timestamp = generated_at.strftime('%Y-%m-%d %H:%M:%S') if generated_at else '—'
 
-    sections = f"""
-                <section class="stat-section">
-                    <div class="stat-grid">{cards}</div>
-                </section>
-                <section class="stat-section">
-                    <h2 class="stat-heading">Formats</h2>
-                    {_bar_chart(stats['formats'], limit=12)}
-                </section>
-                <section class="stat-section">
-                    <h2 class="stat-heading">Generated</h2>
-                    <div class="stat-bars">
-                        <div class="bar-row"><span class="bar-label">Generated at</span>
-                            <span class="bar-extreme">{html.escape(timestamp)}</span></div>
-                        <div class="bar-row"><span class="bar-label">Generation time</span>
-                            <span class="bar-extreme">{html.escape(format_elapsed(elapsed_seconds))}</span></div>
-                    </div>
-                </section>
-    """
-
-    return f"""
-    <!DOCTYPE html>
-    <html lang="en">
-    <head>
-        <meta charset="UTF-8">
-        <meta name="viewport" content="width=device-width, initial-scale=1">
-        <title>Statistics · {title}</title>
-        <link rel="preconnect" href="https://fonts.googleapis.com">
-        <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap">
-        <link rel="stylesheet" href="files/style.css">
-        <link rel="icon" type="image/x-icon" href="https://icons.iconarchive.com/icons/icondesigner.net/hyperion/32/Sidebar-Music-icon.png">
-    </head>
-    <body>
-        <header class="topbar">
-            <div class="topbar-inner">
-                <a id="backButton" href="{page_href('index.html')}" class="icon-btn" title="Back" aria-label="Back">‹</a>
-                <h1 class="site-title"><span class="site-logo">{logo}</span> Statistics</h1>
-                <div class="topbar-actions">
-                    <button id="themeToggle" type="button" class="icon-btn" title="Toggle theme" aria-label="Toggle theme">🌙</button>
+    body = f"""
+        <div class="stats">
+            <section class="stat-section">
+                <div class="stat-grid">{cards}</div>
+            </section>
+            <section class="stat-section">
+                <h2 class="stat-heading">Formats</h2>
+                {_bar_chart(stats['formats'], limit=12)}
+            </section>
+            <section class="stat-section">
+                <h2 class="stat-heading">Generated</h2>
+                <div class="stat-bars">
+                    <div class="bar-row"><span class="bar-label">Generated at</span>
+                        <span class="bar-extreme">{html.escape(timestamp)}</span></div>
+                    <div class="bar-row"><span class="bar-label">Generation time</span>
+                        <span class="bar-extreme">{html.escape(format_elapsed(elapsed_seconds))}</span></div>
                 </div>
-            </div>
-        </header>
-        <main class="container">
-            <div class="stats">{sections}</div>
-        </main>
-        <footer class="footer">
-            <span class="muted">{tracks:,} tracks · {format_filesize(stats['total_bytes'])}</span>
-        </footer>
-        {player_bar_html()}
-    </body>
-    </html>
-    """
+            </section>
+        </div>"""
+
+    trail = [(config.site_name, 'index.html'), ('Statistics', 'statistics.html')]
+    return page_html(f'Statistics · {config.site_name}', trail, body,
+                     f"{tracks:,} tracks · {format_filesize(stats['total_bytes'])}",
+                     main_title='Statistics')
 
 
 def save_html(html_text, html_folder, file_name='index.html'):
-    with open(os.path.join(html_folder, file_name), 'w') as f:
+    with open(os.path.join(html_folder, file_name), 'w', encoding='utf-8', errors='replace') as f:
         f.write(html_text)
 
 
-def statistics_link_html():
-    """Special home-page entry (last in the list) linking to the stats page."""
-    return (
-        '<li class="folder-row stat-link" data-title="Statistics">'
-        f'<a href="{page_href("statistics.html")}">'
-        '<span class="folder-cover"><span class="cover-fallback">📊</span></span>'
-        '<span class="folder-meta">'
-        '<span class="folder-name">Statistics</span>'
-        '<span class="folder-sub">Collection overview</span>'
-        '</span>'
-        '<span class="chevron">›</span>'
-        '</a></li>\n'
-    )
+def save_json(data, html_folder, file_name):
+    with open(os.path.join(html_folder, file_name), 'w', encoding='utf-8', errors='replace') as f:
+        json.dump(data, f, ensure_ascii=False, separators=(',', ':'))
 
 
-def process_collection(local_path, public_path, html_folder, file_name, covers_dir, generated=None, parent_file_name=None, display_name=None, stats=None):
-    if generated is None:
-        generated = set()
-    generated.add(file_name)
-    # statistics.html is generated separately after the walk; reserve its name
-    # up front so a user folder can never slug to it.
-    generated.add('statistics.html')
+def sync_assets(html_folder):
+    """Copy the bundled front-end assets into ``<html_folder>/files``.
 
-    total_mp3_count = count_mp3_files(local_path)
-    folders = get_folders(local_path)
-    mp3_files = get_mp3_files(local_path)
-    folder_cover_url = _save_cover_file(find_folder_cover(local_path), covers_dir)
-
-    if stats is not None and mp3_files:
-        stats['albums'] += 1
-
-    # Reserve a unique slugified page name per child folder up front, so the
-    # folder-card links and the recursive page writes agree on the filename.
-    folder_files = {f: reserve_html_name(slugify(f), generated) for f in folders}
-
-    page = header_html(file_name, mp3_files, parent_file_name, display_name)
-    page += generate_folders_html(folders, local_path, covers_dir, folder_files)
-    page += generate_mp3_html(public_path, mp3_files, local_path, covers_dir, folder_cover_url, stats)
-    if file_name == 'index.html':
-        page += statistics_link_html()
-    page += footer_html(file_name, mp3_files, folders, total_mp3_count)
-    save_html(page, html_folder, file_name)
-
-    for folder in folders:
-        folder_path = os.path.join(local_path, folder)
-        folder_public_path = os.path.join(public_path, folder)
-        process_collection(folder_path, folder_public_path, html_folder, folder_files[folder], covers_dir, generated, parent_file_name=file_name, display_name=folder, stats=stats)
-
-    return generated
+    Skipped when the output folder *is* the source (generating into ``web/``).
+    Generated covers are never touched.
+    """
+    dest = os.path.join(html_folder, 'files')
+    if os.path.realpath(dest) == os.path.realpath(ASSETS_SRC):
+        return
+    shutil.copytree(ASSETS_SRC, dest, dirs_exist_ok=True,
+                    ignore=shutil.ignore_patterns('covers'))
 
 
 def prune_orphaned_html(html_folder, generated):
@@ -786,14 +1041,33 @@ def prune_orphaned_html(html_folder, generated):
     return removed
 
 
-if __name__ == '__main__':
-    covers_dir = os.path.join(config.html_folder, COVERS_SUBDIR)
-    os.makedirs(covers_dir, exist_ok=True)
-    stats = new_stats()
+def main():
     start = time.monotonic()
-    generated = process_collection(config.local_path, config.public_path, config.html_folder, 'index.html', covers_dir, stats=stats)
+    html_folder = config.html_folder
+    covers_dir = os.path.join(html_folder, COVERS_SUBDIR)
+    os.makedirs(covers_dir, exist_ok=True)
+    sync_assets(html_folder)
+
+    root = scan_folder(config.local_path)
+    generated = assign_pages(root)
+
+    recent_count = int(getattr(config, 'recent_count', 12) or 0)
+    recent = recent_albums(root, recent_count) if recent_count > 0 else []
+
+    for folder in walk(root):
+        page = folder_page_html(folder, covers_dir, recent if folder is root else None)
+        save_html(page, html_folder, folder.page)
+
+    save_json(build_search_index(root, covers_dir), html_folder, 'search.json')
+    save_json(manifest_json(), html_folder, 'manifest.webmanifest')
+
     elapsed = time.monotonic() - start
-    save_html(statistics_page_html(stats, datetime.now(), elapsed), config.html_folder, 'statistics.html')
-    removed = prune_orphaned_html(config.html_folder, generated)
+    save_html(statistics_page_html(collect_stats(root), datetime.now(), elapsed),
+              html_folder, 'statistics.html')
+    removed = prune_orphaned_html(html_folder, generated)
     if removed:
         print(f'Removed {len(removed)} orphaned HTML file(s): ' + ', '.join(sorted(removed)))
+
+
+if __name__ == '__main__':
+    main()

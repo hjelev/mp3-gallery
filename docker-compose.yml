@@ -7,8 +7,8 @@ services:
       PUBLIC_PATH: ${PUBLIC_PATH:?set PUBLIC_PATH to the external URL serving your MP3s}
       SITE_NAME: ${SITE_NAME:-MP3 Gallery}
       SITE_LOGO: ${SITE_LOGO:-🎵}
-      DOWNLOAD_ICON: ${DOWNLOAD_ICON:-⬇}
       GENERATE_THUMBNAILS: ${GENERATE_THUMBNAILS:-true}
+      RECENT_COUNT: ${RECENT_COUNT:-12}
       REFRESH_INTERVAL: ${REFRESH_INTERVAL:-3600}
     volumes:
       - ${MP3_DIR:?set MP3_DIR to your MP3 collection path}:/mp3:ro
