@@ -8,6 +8,7 @@ import os
 import re
 import shutil
 import time
+import unicodedata
 from collections import Counter, namedtuple
 from datetime import datetime
 from urllib.parse import quote
@@ -216,14 +217,38 @@ def split_track_numbers(titles):
     return pairs
 
 
+# Cyrillic -> Latin for page names. Bulgarian letters follow the official
+# Bulgarian transliteration; the rest cover Russian, Ukrainian, Belarusian,
+# Serbian and Macedonian names.
+CYRILLIC_TO_LATIN = str.maketrans({
+    'а': 'a', 'б': 'b', 'в': 'v', 'г': 'g', 'д': 'd', 'е': 'e', 'ж': 'zh',
+    'з': 'z', 'и': 'i', 'й': 'y', 'к': 'k', 'л': 'l', 'м': 'm', 'н': 'n',
+    'о': 'o', 'п': 'p', 'р': 'r', 'с': 's', 'т': 't', 'у': 'u', 'ф': 'f',
+    'х': 'h', 'ц': 'ts', 'ч': 'ch', 'ш': 'sh', 'щ': 'sht', 'ъ': 'a',
+    'ь': 'y', 'ю': 'yu', 'я': 'ya', 'ѝ': 'i',
+    'ё': 'yo', 'ы': 'y', 'э': 'e',
+    'є': 'ye', 'і': 'i', 'ї': 'yi', 'ґ': 'g', 'ў': 'u',
+    'ђ': 'dj', 'ј': 'j', 'љ': 'lj', 'њ': 'nj', 'ћ': 'c', 'џ': 'dz',
+    'ѓ': 'gj', 'ќ': 'kj', 'ѕ': 'dz',
+})
+
+
+def transliterate(text):
+    """Replace Cyrillic letters in lowercase ``text`` with Latin ones."""
+    # Compose first: some systems store й as и + a combining breve.
+    text = unicodedata.normalize('NFC', text)
+    text = re.sub(r'ия\b', 'ia', text)  # София -> sofia, not sofiya
+    return text.translate(CYRILLIC_TO_LATIN)
+
+
 def slugify(name):
     """Turn a folder name into a clean, URL-friendly slug.
 
-    Lowercases, replaces every run of non-alphanumeric characters (spaces,
+    Lowercases, converts Cyrillic to Latin, replaces every run of non-alphanumeric characters (spaces,
     punctuation, etc.) with a single ``-``, and trims leading/trailing dashes so
     the resulting ``.html`` filenames don't need ugly percent-encoding.
     """
-    slug = re.sub(r'[^a-z0-9]+', '-', name.lower()).strip('-')
+    slug = re.sub(r'[^a-z0-9]+', '-', transliterate(name.lower())).strip('-')
     return slug or 'untitled'
 
 
