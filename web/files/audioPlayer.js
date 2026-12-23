@@ -1239,7 +1239,7 @@
 
     // Per-page setup, run on first load and after every in-place navigation.
     function initPage() {
-        if (layoutToggle) layoutToggle.hidden = !$('audioFiles');
+        if (layoutToggle) layoutToggle.hidden = !document.querySelector('#main .folder-list'); // only folders have two layouts
         var cur = currentDescriptor();
         setActive(cur ? cur.src : null);
         paintDurations();

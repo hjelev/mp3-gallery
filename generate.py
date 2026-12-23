@@ -198,6 +198,24 @@ def clean_title_from_filename(filename):
     return ' '.join(name.split()).strip() or filename
 
 
+def split_track_numbers(titles):
+    """``[(number, title), ...]`` when the file names carry their own track
+    numbers (``01. Angel`` -> ``(1, 'Angel')``), else None.
+
+    Only when every title starts with a number and they strictly increase, so
+    songs that merely begin with one (``99 Luftballons``) are left alone.
+    """
+    if len(titles) < 2:
+        return None
+    pairs = []
+    for title in titles:
+        m = re.match(r'(\d{1,3})[.)]?\s+(?=\S)(.+)', title)
+        if not m or (pairs and int(m[1]) <= pairs[-1][0]):
+            return None
+        pairs.append((int(m[1]), m[2]))
+    return pairs
+
+
 def slugify(name):
     """Turn a folder name into a clean, URL-friendly slug.
 
@@ -291,12 +309,12 @@ def _plural(count, word):
 
 
 def folder_summary(folder):
-    """Short description of a folder's contents, e.g. ``3 folders · 42 tracks``."""
+    """Short description of a folder's contents, e.g. ``3 folders, 42 tracks``."""
     parts = []
     if folder.children:
         parts.append(_plural(len(folder.children), 'folder'))
     parts.append(_plural(folder.total_tracks, 'track'))
-    return ' · '.join(parts)
+    return ', '.join(parts)
 
 
 def _thumb_path(dest_path):
@@ -538,22 +556,21 @@ def icon(name):
             f'<use href="files/icons.svg?v={ASSET_VERSION}#{name}"></use></svg>')
 
 
-def placeholder_html(name, glyph=None):
-    """Generated stand-in cover: a gradient seeded by ``name`` with its initials
-    (or an icon), so every art-less folder gets a stable, distinct tile."""
+def placeholder_html(name):
+    """Generated stand-in cover: a flat sleeve in a colour seeded by ``name``,
+    printed with the name (or just its initials at thumbnail size, see .ph in
+    style.css), so every art-less folder gets a stable, distinct tile."""
     hue = int(hashlib.sha1(name.encode('utf-8', 'replace')).hexdigest()[:4], 16) % 360
-    if glyph:
-        inner = icon(glyph)
-    else:
-        words = re.findall(r'\w+', name)
-        inner = html.escape(''.join(w[0] for w in words[:2]).upper()) or icon('music')
-    return f'<span class="ph" style="--ph-h:{hue}">{inner}</span>'
+    initials = ''.join(w[0] for w in re.findall(r'\w+', name)[:2]).upper()
+    return (f'<span class="ph" style="--ph-h:{hue}" aria-hidden="true">'
+            f'<span class="ph-name">{html.escape(name.replace("_", " "))}</span>'
+            f'<span class="ph-initials">{html.escape(initials)}</span></span>')
 
 
-def cover_html(cover_url, name, glyph=None):
+def cover_html(cover_url, name):
     if cover_url:
         return f'<img src="{url_path(cover_url)}" alt="" loading="lazy" decoding="async">'
-    return placeholder_html(name, glyph)
+    return placeholder_html(name)
 
 
 def crumbs_html(trail):
@@ -608,7 +625,7 @@ def page_html(title, trail, main_html, footer_text, main_title='', accent=None):
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
     <title>{html.escape(title)}</title>
-    <meta name="theme-color" content="#4f46e5">
+    <meta name="theme-color" content="#1c1f21">
     <script>{_HEAD_SCRIPT}</script>
     <link rel="stylesheet" href="files/style.css?v={v}">
     <link rel="icon" href="files/favicon.svg?v={v}" type="image/svg+xml">
@@ -707,16 +724,16 @@ def generate_folders_html(folders, covers_dir):
     folders_html = ''
     for folder in folders:
         safe = html.escape(folder.name)
+        stack = ' stack' if len(folder.children) > 1 else ''
         cover = cover_html(resolve_folder_cover(folder, covers_dir), folder.name)
         folders_html += (
-            f'<li class="folder-row" data-title="{safe}">'
+            f'<li class="folder-row{stack}" data-title="{safe}">'
             f'<a href="{page_href(folder.page)}">'
             f'<span class="folder-cover">{cover}</span>'
             '<span class="folder-meta">'
             f'<span class="folder-name">{safe}</span>'
             f'<span class="folder-sub">{html.escape(folder_summary(folder))}</span>'
             '</span>'
-            f'<span class="chevron">{icon("chevron-right")}</span>'
             '</a></li>\n'
         )
     return folders_html
@@ -727,31 +744,28 @@ def generate_mp3_html(folder, covers_dir):
     accent = cover_accent(cover) or ''
     artist = html.escape(folder.artist)
     album = html.escape(folder.name)
-    cover_tile = cover_html(cover, folder.name or config.site_name, glyph='music')
     actions = (
         f'<button class="track-action play-next" title="Play next" aria-label="Play next">{icon("play-next")}</button>'
         f'<button class="track-action add-queue" title="Add to queue" aria-label="Add to queue">{icon("add-queue")}</button>'
         f'<button class="track-action share-track" title="Copy link" aria-label="Copy link to track">{icon("link")}</button>'
     )
 
+    titles = [clean_title_from_filename(a.name) for a in folder.audio]
+    numbered = split_track_numbers(titles)
     mp3_html = ''
     for index, audio in enumerate(folder.audio, start=1):
         rel = os.path.join(folder.rel, audio.name) if folder.rel else audio.name
         src = html.escape(media_url(rel))
-        title = html.escape(clean_title_from_filename(audio.name))
-        ext = os.path.splitext(audio.name)[1].lstrip('.').upper()
-        sub = html.escape(f'{ext} · {format_filesize(audio.size)}')
+        title = html.escape(titles[index - 1])
+        number, label = numbered[index - 1] if numbered else (index, titles[index - 1])
 
         mp3_html += f"""
         <li class="track" tabindex="0" data-src="{src}" data-title="{title}" data-artist="{artist}" data-album="{album}" data-cover="{url_path(cover or '')}" data-accent="{accent}">
-            <span class="track-cover">{cover_tile}</span>
-            <span class="track-index">{index}</span>
-            <span class="track-meta">
-                <span class="track-title">{title}</span>
-                <span class="track-sub">{sub}</span>
-            </span>
-            <span class="track-duration"></span>
+            <span class="track-index">{number}</span>
+            <span class="track-title">{html.escape(label)}</span>
             <span class="track-actions">{actions}<a class="track-action track-download" href="{src}" download title="Download" aria-label="Download">{icon("download")}</a></span>
+            <span class="track-size">{format_filesize(audio.size)}</span>
+            <span class="track-duration"></span>
         </li>"""
     return mp3_html
 
@@ -805,8 +819,8 @@ def player_bar_html():
         <p id="queueDialogTitle" class="modal-title">A queue is already playing</p>
         <p class="modal-text">Keep the current queue, or replace it?</p>
         <div class="modal-actions">
-            <button id="qdAddSong" class="modal-btn">Keep queue · add this song</button>
-            <button id="qdAddFolder" class="modal-btn">Keep queue · add whole folder</button>
+            <button id="qdAddSong" class="modal-btn">Keep queue, add this song</button>
+            <button id="qdAddFolder" class="modal-btn">Keep queue, add whole folder</button>
             <button id="qdReplace" class="modal-btn">Replace queue with this folder</button>
             <button id="qdCancel" class="modal-btn modal-btn-ghost">Cancel</button>
         </div>
@@ -822,7 +836,7 @@ def folder_footer_text(folder):
         stats.append(f'{len(folder.audio)} audio files in this folder')
     if folder.children and folder.parent is not None:
         stats.append(f'{len(folder.children)} folders')
-    return ' · '.join(stats)
+    return ', '.join(stats)
 
 
 def statistics_link_html():
@@ -830,12 +844,11 @@ def statistics_link_html():
     return (
         '<li class="folder-row stat-link" data-title="Statistics">'
         f'<a href="{page_href("statistics.html")}">'
-        f'<span class="folder-cover"><span class="ph ph-accent">{icon("chart")}</span></span>'
+        f'<span class="folder-cover"><span class="ph ph-icon">{icon("chart")}</span></span>'
         '<span class="folder-meta">'
         '<span class="folder-name">Statistics</span>'
         '<span class="folder-sub">Collection overview</span>'
         '</span>'
-        f'<span class="chevron">{icon("chevron-right")}</span>'
         '</a></li>\n'
     )
 
@@ -853,12 +866,14 @@ def folder_page_html(folder, covers_dir, recent=None):
         body += page_head_html(folder)
     if recent:
         body += recent_shelf_html(recent, covers_dir)
-    body += '\n        <ul id="audioFiles" class="track-list">\n'
-    body += generate_folders_html(folder.children, covers_dir)
-    body += generate_mp3_html(folder, covers_dir)
-    if is_root:
-        body += statistics_link_html()
-    body += '        </ul>'
+    if folder.children or is_root:
+        body += '\n        <ul class="folder-list">\n'
+        body += generate_folders_html(folder.children, covers_dir)
+        if is_root:
+            body += statistics_link_html()
+        body += '        </ul>'
+    if folder.audio:
+        body += f'\n        <ul class="track-list">{generate_mp3_html(folder, covers_dir)}\n        </ul>'
 
     title = config.site_name if is_root else f'{folder.name} · {config.site_name}'
     return page_html(title, trail_for(folder), body, folder_footer_text(folder),
@@ -893,8 +908,8 @@ def manifest_json():
         'start_url': './',
         'scope': './',
         'display': 'standalone',
-        'background_color': '#15171c',
-        'theme_color': '#4f46e5',
+        'background_color': '#1c1f21',
+        'theme_color': '#1c1f21',
         'icons': [
             {'src': 'files/icon-192.png', 'sizes': '192x192', 'type': 'image/png'},
             {'src': 'files/icon-512.png', 'sizes': '512x512', 'type': 'image/png'},
@@ -923,15 +938,6 @@ def collect_stats(root):
             if ext:
                 stats['formats'][ext] += 1
     return stats
-
-
-def _stat_card(value, label):
-    return (
-        '<div class="stat-card">'
-        f'<span class="stat-value">{html.escape(str(value))}</span>'
-        f'<span class="stat-label">{html.escape(label)}</span>'
-        '</div>'
-    )
 
 
 def _bar_chart(counter, limit=10, value_fmt=None):
@@ -964,39 +970,21 @@ def statistics_page_html(stats, generated_at=None, elapsed_seconds=0):
     """
     tracks = stats['tracks']
 
-    cards = ''.join([
-        _stat_card(f'{tracks:,}', 'Tracks'),
-        _stat_card(f"{stats['albums']:,}", 'Albums'),
-        _stat_card(format_filesize(stats['total_bytes']), 'Total size'),
-        _stat_card(f"{len(stats['formats']):,}", 'Formats'),
-    ])
-
     timestamp = generated_at.strftime('%Y-%m-%d %H:%M:%S') if generated_at else '—'
 
     body = f"""
         <div class="stats">
-            <section class="stat-section">
-                <div class="stat-grid">{cards}</div>
-            </section>
-            <section class="stat-section">
-                <h2 class="stat-heading">Formats</h2>
+            <h2 class="stat-lead">{_plural(tracks, 'track')} in {_plural(stats['albums'], 'album')}, {format_filesize(stats['total_bytes'])}</h2>
+            <section>
+                <h3 class="stat-heading">Formats</h3>
                 {_bar_chart(stats['formats'], limit=12)}
             </section>
-            <section class="stat-section">
-                <h2 class="stat-heading">Generated</h2>
-                <div class="stat-bars">
-                    <div class="bar-row"><span class="bar-label">Generated at</span>
-                        <span class="bar-extreme">{html.escape(timestamp)}</span></div>
-                    <div class="bar-row"><span class="bar-label">Generation time</span>
-                        <span class="bar-extreme">{html.escape(format_elapsed(elapsed_seconds))}</span></div>
-                </div>
-            </section>
+            <p class="muted">Gallery generated {html.escape(timestamp)} in {html.escape(format_elapsed(elapsed_seconds))}.</p>
         </div>"""
 
     trail = [(config.site_name, 'index.html'), ('Statistics', 'statistics.html')]
     return page_html(f'Statistics · {config.site_name}', trail, body,
-                     f"{tracks:,} tracks · {format_filesize(stats['total_bytes'])}",
-                     main_title='Statistics')
+                     '', main_title='Statistics')
 
 
 def save_html(html_text, html_folder, file_name='index.html'):

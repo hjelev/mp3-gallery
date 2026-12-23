@@ -9,10 +9,12 @@ Easiest way to host your mp3 collection online — generate a modern static HTML
 - Fast generation: the collection is listed once and audio files are never
   opened (titles come from file names, so no tag reading over a slow share)
 - Cover art from standalone images (`cover.jpg`, `folder.jpg`, a `Cover/`
-  subfolder…); album pages and the player are tinted with the cover's colour,
-  and folders without art get a generated gradient tile
+  subfolder…); album headers and the player are filled with the cover's colour,
+  and folders without art get a generated sleeve printed with their name
 - Optional cover-art thumbnails (`generate_thumbnails`) — serves downsized
   480px covers for faster loads
+- Folders holding several albums are drawn as a stack of sleeves
+- Numbered tracklists; track numbers are taken from the file names when present
 - Album pages with a header (cover, track count, size, total length) and
   Play / Shuffle / Add to queue / download `.m3u8` playlist buttons
 - Library-wide search of every folder and track (`/` to focus)
@@ -29,7 +31,7 @@ Easiest way to host your mp3 collection online — generate a modern static HTML
   drawer to reorder (drag), remove or clear; persists in the browser
 - Shareable links to a track (`page.html#play=<file>`)
 - Installable to a phone's home screen (web app manifest)
-- Theme/layout toggles and resume of the last track + position (saved in the
+- Light/dark toggle, grid/list toggle for folders, and resume of the last track + position (saved in the
   browser)
 
 ## Requirements
